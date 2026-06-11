@@ -12,6 +12,10 @@ Yumusak filtre:       XU100 piyasa rejimi
 Veri kaynagi: yfinance (ucretsiz). Indikatorler elle hesaplanir (kirilgan bagimlilik yok).
 Bagimliliklar: pandas, numpy, yfinance
 
+NOT (kapanmis bar): Indikatorler yalnizca KAPANMIS son bara gore hesaplanir; henuz
+olusan (forming) mum atilir. Boylece ayni gun icinde tarama tekrarlanabilir olur ve
+backtest ile tutarli kalir (look-ahead yok).
+
 Kullanim:
     python bist_b_screener.py --interval 4h --min-score 3 --tickers tickers.txt
 """
@@ -265,11 +269,44 @@ def fetch_history(cfg: Config, ticker: str, daily: bool, retries: int = 2) -> Op
     return None
 
 
-def resample_4h(df: pd.DataFrame) -> pd.DataFrame:
-    """1 saatlik veriyi 4 saatlik mumlara cevirir."""
+def resample_4h(df: pd.DataFrame, drop_forming: bool = True) -> pd.DataFrame:
+    """1 saatlik veriyi 4 saatlik mumlara cevirir.
+
+    drop_forming=True ise henuz KAPANMAMIS (olusan) son 4h mumunu atar. Bu mum her
+    dakika degistigi icin sinyalleri oynatir ve bir tur look-ahead yaratir; atinca
+    sonuclar ayni 4h penceresi boyunca tekrarlanabilir olur ve backtest ile tutar.
+    """
     agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
     out = df.resample("4h").agg(agg).dropna(subset=["Open", "Close"])
-    return out[out["Volume"] > 0]
+    out = out[out["Volume"] > 0]
+    if drop_forming and len(out) > 0:
+        last_ts = out.index[-1]
+        try:
+            now = (pd.Timestamp.now(tz=last_ts.tz) if last_ts.tz is not None
+                   else pd.Timestamp.now())
+            # bar [last_ts, last_ts+4h) ; kapanmissa now >= last_ts+4h
+            if now < last_ts + pd.Timedelta(hours=4):
+                out = out.iloc[:-1]
+        except Exception:
+            # emin degilsek guvenli tarafta kal: son bari at
+            out = out.iloc[:-1]
+    return out
+
+
+def _drop_forming_daily(df: pd.DataFrame) -> pd.DataFrame:
+    """Henuz kapanmamis (bugune ait) gunluk bari atar. interval='1d' modunda
+    sinyal bari da gunluk oldugu icin canli/oynak bugunku bari elemek gerekir."""
+    if df is None or len(df) == 0:
+        return df
+    last_ts = df.index[-1]
+    try:
+        today = (pd.Timestamp.now(tz=last_ts.tz).normalize()
+                 if last_ts.tz is not None else pd.Timestamp.now().normalize())
+        if last_ts.normalize() >= today:
+            return df.iloc[:-1]
+    except Exception:
+        pass
+    return df
 
 
 # ============================================================
@@ -446,7 +483,9 @@ def worker(cfg: Config, ticker: str, idx_intraday, idx_daily) -> Optional[dict]:
         if intraday is None:
             return None
         if cfg.interval == "4h":
-            intraday = resample_4h(intraday)
+            intraday = resample_4h(intraday)            # kapanmamis 4h mumu atilir
+        else:  # 1d: sinyal bari da gunluk -> kapanmamis bugunku bari at
+            intraday = _drop_forming_daily(intraday)
         daily = fetch_history(cfg, ticker, daily=True)
         return analyze(cfg, ticker, intraday, daily, idx_intraday, idx_daily)
     except Exception as e:
@@ -484,8 +523,9 @@ def run(cfg: Config, tickers_path: str, exclude_path: str, out_path: str):
     # endeks verisini bir kez cek
     log.info("Endeks verisi cekiliyor (%s)...", cfg.index_symbol)
     idx_intraday = fetch_history(cfg, cfg.index_symbol, daily=False)
-    if idx_intraday is not None and cfg.interval == "4h":
-        idx_intraday = resample_4h(idx_intraday)
+    if idx_intraday is not None:
+        idx_intraday = (resample_4h(idx_intraday) if cfg.interval == "4h"
+                        else _drop_forming_daily(idx_intraday))
     idx_daily = fetch_history(cfg, cfg.index_symbol, daily=True)
 
     results: list[dict] = []
@@ -670,8 +710,9 @@ def collect_results(cfg: Config, tickers_path: str, exclude_path: str, progress=
     if cfg.limit:
         tickers = tickers[: cfg.limit]
     idx_intraday = fetch_history(cfg, cfg.index_symbol, daily=False)
-    if idx_intraday is not None and cfg.interval == "4h":
-        idx_intraday = resample_4h(idx_intraday)
+    if idx_intraday is not None:
+        idx_intraday = (resample_4h(idx_intraday) if cfg.interval == "4h"
+                        else _drop_forming_daily(idx_intraday))
     idx_daily = fetch_history(cfg, cfg.index_symbol, daily=True)
     results = []
     done = 0
