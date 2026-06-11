@@ -1,0 +1,9 @@
+.cache_bist/
+.cache_bist_bt/
+bist_b_sonuc_*.csv
+bist_b_backtest_*.csv
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+venv/

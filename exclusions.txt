@@ -1,0 +1,5 @@
+# Taranmayacak hisseler (tedbir / VBTS / gozetim pazari vb.)
+# Her satira bir sembol. Bu veri yfinance'te yok; manuel veya KAP'tan
+# scrape ile guncelleyebilirsin (senin scraper deneyiminle otomatiklesir).
+# Ornek:
+# XXXXX
