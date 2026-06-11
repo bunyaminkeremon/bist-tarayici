@@ -10,7 +10,13 @@ BASLATMA:
     cd ~/Desktop/bist-tarayici
     python3 -m streamlit run app.py
 -> Tarayicida acilir (http://localhost:8501).
+
+NOT: Bu bir FIKIR TARAMASIDIR, kanitlanmis al sinyali degildir. Genis backtest bu
+stratejinin saglam/kalici bir edge tasimadigini gosterdi; cikan hisseleri otomatik
+'al' olarak gorme. Karar grafik + haber + kendi yorumunla verilir.
 """
+import os
+
 import pandas as pd
 import streamlit as st
 
@@ -27,6 +33,14 @@ with st.sidebar:
         "Mod", ["B — Dip dönüş", "A — Trend takibi"], index=0,
         help="B: düşmüş, tekrar yükselebilir. A: güçlü trendde, devam edebilir.")
     mode_code = "A" if mode_label.startswith("A") else "B"
+
+    # BIST evreni: likit 300 (varsayilan) ya da tüm BIST
+    evren = "Likit 300"
+    if not is_kripto:
+        evren = st.radio(
+            "Evren", ["Likit 300", "Tüm BIST"], index=0,
+            help="Likit 300: en çok işlem gören 300 hisse (gerçekten tradeable, daha temiz). "
+                 "Tüm BIST: ~600 hisse (küçük/likit olmayanlar dahil).")
 
     para = "USDT" if is_kripto else "TL"
     sermaye = st.number_input(f"Sermaye ({para})", min_value=0, value=100000, step=1000)
@@ -54,7 +68,16 @@ else:
     st.caption("Düşmüş, tekrar yükselebilecek varlıklar. "
                "Yatırım tavsiyesi değildir; emir anında borsadan canlı fiyat teyit et.")
 
-scan_key = f"{varlik} | {mode_label}"
+# --- DÜRÜST UYARI: bu bir fikir taramasidir, kanitlanmis sinyal degildir ---
+st.warning(
+    "⚠️ **Bu bir fikir taramasıdır — kanıtlanmış bir 'al' sinyali DEĞİLDİR.** "
+    "Geniş backtest (tüm evren + likit 300 + out-of-sample) bu stratejinin sağlam, "
+    "kalıcı bir edge taşımadığını gösterdi; görünen geçmiş başarı büyük ölçüde piyasanın "
+    "kendi yükselişiydi. Çıkan hisseleri otomatik 'al' olarak görme — grafik, haber ve "
+    "kendi yorumunla karar ver. Bu piyasada al-tut çoğu aktif stratejiyi geçti."
+)
+
+scan_key = f"{varlik} | {mode_label}" + ("" if is_kripto else f" | {evren}")
 
 if st.button("🔍 TARA", type="primary", width="stretch"):
     prog = st.progress(0.0)
@@ -73,11 +96,20 @@ if st.button("🔍 TARA", type="primary", width="stretch"):
                            min_turnover_tl=500_000.0)
             df = k.tara_kripto(cfg, top_n=int(coin_n), progress=cb)
         else:
+            # Evren secimi: likit 300 (varsayilan) -> bist300.txt; yoksa tüm BIST
+            tickers_file = "tickers.txt"
+            if evren == "Likit 300":
+                if os.path.exists("bist300.txt"):
+                    tickers_file = "bist300.txt"
+                else:
+                    st.warning("`bist300.txt` bulunamadı; tüm BIST taranıyor. "
+                               "Likit listeyi oluşturmak için: `python3 top_universe.py 300 bist300.txt`")
+            # alinabilir + temel: KALITE süzgeci açık (kârlı + faaliyet marjı >= 0)
             cfg = s.Config(interval="4h", min_score=int(min_score), mode=mode_code,
                            alinabilir=True, temel=True,
                            sermaye=float(sermaye), risk_pct=float(risk), hedef_pct=float(hedef),
                            stop_atr=float(stop_atr), workers=int(workers), use_cache=False)
-            df = s.tara_alinabilir(cfg, "tickers.txt", "exclusions.txt", progress=cb)
+            df = s.tara_alinabilir(cfg, tickers_file, "exclusions.txt", progress=cb)
         st.session_state["sonuc"] = df
         st.session_state["zaman"] = pd.Timestamp.now().strftime("%H:%M:%S")
         st.session_state["scan_key"] = scan_key
@@ -97,7 +129,7 @@ if "sonuc" in st.session_state:
         st.warning("Ölçütü geçen alınabilir varlık YOK. Temiz setup yoksa işlem yapmamak da "
                    "bir karardır. Daha geniş bakmak için soldan 'Minimum skor'u 2 yap.")
     else:
-        st.success(f"{len(df)} alınabilir  —  {st.session_state.get('scan_key','')}  —  "
+        st.success(f"{len(df)} aday  —  {st.session_state.get('scan_key','')}  —  "
                    f"tarama {st.session_state.get('zaman','')}")
         st.dataframe(df, width="stretch", hide_index=True)
         st.info(
@@ -105,6 +137,7 @@ if "sonuc" in st.session_state:
             f"stopu yukarı çek ve fiyat tepe yaptıkça sürükle — trailing).  "
             f"**lot/miktar/tutar** = sabit %{risk:g} riske göre öneri."
         )
-        st.caption("Karar senin: grafiğe bak, haber kontrol et, emir anında canlı fiyata göre stop/miktarı güncelle.")
+        st.caption("Bunlar 'al' sinyali değil, araştırılacak adaylardır. Karar senin: "
+                   "grafiğe bak, haber kontrol et, emir anında canlı fiyata göre stop/miktarı güncelle.")
 else:
     st.info("Soldan ayarları seç, sonra **TARA** butonuna bas.")
