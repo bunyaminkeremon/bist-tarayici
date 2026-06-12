@@ -51,7 +51,7 @@ class Config:
     interval: str = "4h"            # "4h" veya "1d"
     rsi_len: int = 14
     bb_len: int = 20
-    bb_mult: float = 2.0
+    bb_mult: float = 2.6
     ema_len: int = 50               # gerilme EMA'si
     stretch_pct: float = 0.03       # EMA altinda en az %3 gerilme
     vol_len: int = 20
@@ -59,9 +59,11 @@ class Config:
     adx_len: int = 14
     adx_strong: float = 30.0        # bunun ustu + eksi DI baskinsa = guclu dusus
     rs_lookback: int = 10           # rolatif guc bar sayisi
-    min_turnover_tl: float = 5_000_000.0   # min ort. islem hacmi (TL/bar)
+    min_turnover_tl: float = 15_000_000.0   # min ort. islem hacmi (TL/bar)
     htf_ema_len: int = 200          # gunluk yapi EMA'si
-    htf_factor: float = 0.90        # gunluk kapanis >= EMA200 * bu
+    htf_factor: float = 0.95        # gunluk kapanis >= EMA200 * bu
+    vol_floor_pct: float = 1.5      # ATR/fiyat alt sinir (% — 4h olcek; bu altinda cok durgun)
+    vol_ceil_pct: float = 5.0       # ATR/fiyat ust sinir (% — 4h olcek; bu ustunde cok oynak/whipsaw)
     index_symbol: str = "XU100.IS"  # BIST 100
     min_score: int = 3
     mode: str = "B"                 # "B" = dip donus, "A" = trend takibi
@@ -201,6 +203,38 @@ def candle_patterns(df: pd.DataFrame) -> pd.Series:
     morning_star = bar1_red & star_small & bar3_green
 
     return (hammer | bull_engulf | morning_star).fillna(False)
+
+
+def support_resistance(daily: pd.DataFrame, price: float,
+                       lookback: int = 120, wing: int = 3) -> tuple:
+    """Pivot (swing) tabanli en yakin destek/direnc.
+
+    - Pivot tepe: bir barin HIGH'i, solundaki ve sagindaki `wing` barin hepsinden yuksek.
+    - Pivot dip : bir barin LOW'u, solundaki ve sagindaki `wing` barin hepsinden dusuk.
+    - Destek  = fiyatin ALTINDAKI en yakin pivot dip.
+    - Direnc  = fiyatin USTUNDEKI en yakin pivot tepe.
+    Doner: (destek, direnc) — bulunamayan taraf None.
+    NOT: Bu bir HARITA bilgisidir, donus garantisi degildir.
+    """
+    if daily is None or len(daily) < (2 * wing + 5) or not np.isfinite(price) or price <= 0:
+        return None, None
+    d = daily.tail(lookback)
+    h = d["High"].to_numpy(dtype=float)
+    l = d["Low"].to_numpy(dtype=float)
+    n = len(d)
+    piv_hi, piv_lo = [], []
+    for i in range(wing, n - wing):
+        win_h = h[i - wing: i + wing + 1]
+        win_l = l[i - wing: i + wing + 1]
+        if np.isfinite(h[i]) and h[i] == np.nanmax(win_h):
+            piv_hi.append(h[i])
+        if np.isfinite(l[i]) and l[i] == np.nanmin(win_l):
+            piv_lo.append(l[i])
+    altta = [p for p in piv_lo if p < price]
+    ustte = [p for p in piv_hi if p > price]
+    destek = max(altta) if altta else None
+    direnc = min(ustte) if ustte else None
+    return destek, direnc
 
 
 # ============================================================
@@ -348,15 +382,14 @@ def analyze(cfg: Config, ticker: str, intraday: pd.DataFrame, daily: pd.DataFram
     plus_di, minus_di, adx_v = dmi_adx(h, l, c, cfg.adx_len)
     atr_v = atr(h, l, c, cfg.adx_len)
     vol_avg = sma(v, cfg.vol_len)
-    vwap_v = session_vwap(df)
     bull = candle_patterns(df)
 
     last = -1
 
-    # --- ASAMA 1: yeterince dusmus mu ---
-    was_oversold = rsi_v.tail(5).min() < 30.0
-    rsi_rising = rsi_v.iloc[last] > rsi_v.iloc[last - 1]
-    rsi_cond = bool(was_oversold and rsi_rising)
+    # --- ASAMA 1: yeterince dusmus mu (RSI <=30 gordu, simdi >45'e cikti) ---
+    was_oversold = rsi_v.tail(10).min() <= 30.0
+    rsi_recovered = rsi_v.iloc[last] > 45.0
+    rsi_cond = bool(was_oversold and rsi_recovered)
 
     bb_tagged = (l - bb_low).tail(5).min() <= 0.0
     bb_cond = bool(bb_tagged and c.iloc[last] > bb_low.iloc[last])
@@ -367,17 +400,19 @@ def analyze(cfg: Config, ticker: str, intraday: pd.DataFrame, daily: pd.DataFram
     )
     oversold_dim = int(rsi_cond or bb_cond)
 
-    # --- ASAMA 2: donuyor mu ---
-    macd_turn = bool(hist.iloc[last] > hist.iloc[last - 1] and hist.iloc[last - 1] <= hist.iloc[last - 2])
-    bull_candle = bool(bull.iloc[last])
-    reversal_dim = int(bull_candle and macd_turn)
+    # --- ASAMA 2: donuyor mu (fiyat-aksiyon teyidi) ---
+    close_break = bool(c.iloc[last] > h.iloc[last - 1])   # onceki barin tepesini asarak kapatti
+    bull_candle = bool(bull.iloc[last])                   # boga donus mumu (cekic/yutan/sabah yildizi)
+    reversal_dim = int(close_break or bull_candle)
 
     # --- diger boyutlar ---
     vol_confirm = bool(v.iloc[last] > vol_avg.iloc[last] * cfg.vol_mult)
     vol_dim = int(vol_confirm)
 
-    vwap_cond = bool(c.iloc[last] <= vwap_v.iloc[last] and c.iloc[last] > c.iloc[last - 1])
-    vwap_dim = int(vwap_cond)
+    # --- DIP YAPISI (4h-uygun, VWAP yerine): higher-low + yukari kapanis ---
+    higher_low = bool(l.iloc[last] > l.iloc[last - 1])    # daha yuksek dip = dusus tukeniyor
+    up_close = bool(c.iloc[last] > c.iloc[last - 1])
+    dip_yapisi_dim = int(higher_low and up_close)
 
     # rolatif guc (XU100'e gore) — once saatlik, yoksa gunluk endeksten hizala
     rs_dim = 0
@@ -407,6 +442,11 @@ def analyze(cfg: Config, ticker: str, intraday: pd.DataFrame, daily: pd.DataFram
     avg_turnover = sma(turnover, cfg.vol_len).iloc[last]
     liq_ok = bool(pd.notna(avg_turnover) and avg_turnover >= cfg.min_turnover_tl)
 
+    # --- volatilite kapisi: ATR/fiyat banti (cok durgun ve cok vahsi disarida) ---
+    atr_pct = (float(atr_v.iloc[last] / c.iloc[last] * 100)
+               if (pd.notna(atr_v.iloc[last]) and c.iloc[last] > 0) else np.nan)
+    vol_ok = bool(pd.notna(atr_pct) and cfg.vol_floor_pct <= atr_pct <= cfg.vol_ceil_pct)
+
     structure_ok = False
     if daily is not None and len(daily) >= 30:
         d_ema = ema(daily["Close"], cfg.htf_ema_len).iloc[-1]
@@ -419,14 +459,33 @@ def analyze(cfg: Config, ticker: str, intraday: pd.DataFrame, daily: pd.DataFram
         ix_ema = ema(idx_daily["Close"], 50).iloc[-1]
         regime_ok = bool(pd.notna(ix_ema) and idx_daily["Close"].iloc[-1] > ix_ema)
 
+    # destek / direnc (gunluk pivotlardan; 4h yoksa eldeki barlardan)
+    fiyat_now = float(c.iloc[last])
+    sr_src = daily if (daily is not None and len(daily) >= 30) else df
+    destek, direnc = support_resistance(sr_src, fiyat_now)
+
+    # 52 hafta konumu: 0 = yillik dip, 100 = yillik zirve
+    yil_konum = None
+    if daily is not None and len(daily) >= 60:
+        d52 = daily.tail(252)
+        hi52 = float(d52["High"].max()); lo52 = float(d52["Low"].min())
+        if np.isfinite(hi52) and np.isfinite(lo52) and hi52 > lo52:
+            yil_konum = round(min(max((fiyat_now - lo52) / (hi52 - lo52) * 100, 0), 100), 0)
+
     base = {
         "ticker": ticker.replace(".IS", ""),
         "fiyat": round(float(c.iloc[last]), 2),
+        "yil_konum": yil_konum,
+        "destek": round(destek, 2) if destek else None,
+        "direnc": round(direnc, 2) if direnc else None,
+        "destek_%": round((fiyat_now / destek - 1) * 100, 1) if destek else None,
+        "direnc_%": round((direnc / fiyat_now - 1) * 100, 1) if direnc else None,
         "rejim_ok": int(regime_ok),
         "rolatif_guc": rs_dim,
         "rsi": round(float(rsi_v.iloc[last]), 1) if pd.notna(rsi_v.iloc[last]) else None,
         "adx": round(float(adx_v.iloc[last]), 1) if pd.notna(adx_v.iloc[last]) else None,
         "atr": round(float(atr_v.iloc[last]), 4) if pd.notna(atr_v.iloc[last]) else float("nan"),
+        "atr_pct": round(atr_pct, 1) if pd.notna(atr_pct) else None,
         "ort_hacim_tl": int(avg_turnover) if pd.notna(avg_turnover) else 0,
         "tarih": str(df.index[last]),
     }
@@ -439,12 +498,12 @@ def analyze(cfg: Config, ticker: str, intraday: pd.DataFrame, daily: pd.DataFram
             "hacim": vol_dim,
         })
     else:  # B modu
-        score = oversold_dim + reversal_dim + vol_dim + vwap_dim + rs_dim
-        qualified = bool((not strong_downtrend) and liq_ok and structure_ok)
+        score = oversold_dim + reversal_dim + vol_dim + dip_yapisi_dim + rs_dim
+        qualified = bool((not strong_downtrend) and liq_ok and structure_ok and regime_ok and vol_ok)
         base.update({
             "skor": score, "uygun": int(qualified),
             "asiri_satim": oversold_dim, "donus_tetigi": reversal_dim,
-            "hacim": vol_dim, "vwap_donus": vwap_dim, "mum": int(bull_candle),
+            "hacim": vol_dim, "dip_yapisi": dip_yapisi_dim, "mum": int(bull_candle),
         })
     return base
 
@@ -497,16 +556,43 @@ def fetch_fundamentals(ticker: str, retries: int = 1) -> dict:
     """yfinance temel veri: EPS (kar), kar marji, piyasa degeri. Hatada None doner."""
     for a in range(retries + 1):
         try:
-            info = yf.Ticker(ticker).info or {}
+            tk = yf.Ticker(ticker)
+            info = tk.info or {}
+            # sonraki bilanco tarihine kac gun var (bilinmiyorsa None)
+            bilanco_gun = None
+            try:
+                cal = tk.calendar
+                dates = None
+                if isinstance(cal, dict):
+                    dates = cal.get("Earnings Date")
+                elif cal is not None and hasattr(cal, "loc") and "Earnings Date" in getattr(cal, "index", []):
+                    dates = list(cal.loc["Earnings Date"])
+                if dates:
+                    if not isinstance(dates, (list, tuple)):
+                        dates = [dates]
+                    today = pd.Timestamp.now().normalize()
+                    fut_days = []
+                    for d in dates:
+                        ts = pd.Timestamp(d)
+                        if ts.tzinfo is not None:
+                            ts = ts.tz_localize(None)
+                        delta = (ts.normalize() - today).days
+                        if delta >= 0:
+                            fut_days.append(delta)
+                    if fut_days:
+                        bilanco_gun = min(fut_days)
+            except Exception:
+                pass
             return {
                 "eps": info.get("trailingEps"),
                 "kar_marji": info.get("profitMargins"),
                 "piyasa_degeri": info.get("marketCap"),
+                "bilanco_gun": bilanco_gun,
             }
         except Exception:
             if a < retries:
                 time.sleep(0.5)
-    return {"eps": None, "kar_marji": None, "piyasa_degeri": None}
+    return {"eps": None, "kar_marji": None, "piyasa_degeri": None, "bilanco_gun": None}
 
 
 def run(cfg: Config, tickers_path: str, exclude_path: str, out_path: str):
@@ -602,22 +688,6 @@ def run(cfg: Config, tickers_path: str, exclude_path: str, out_path: str):
             print("=" * 78 + "\n")
             return
 
-        # --- RISK YONETIMI: ATR stop + hedef (+ pozisyon onerisi) ---
-        topn["atr"] = pd.to_numeric(topn["atr"], errors="coerce")
-        topn["stop"] = (topn["fiyat"] - cfg.stop_atr * topn["atr"]).round(2)
-        topn["stop%"] = (cfg.stop_atr * topn["atr"] / topn["fiyat"] * 100).round(1)
-        topn["min_kar"] = (topn["fiyat"] * (1 + cfg.hedef_pct / 100.0)).round(2)
-        risk_cols = ["stop", "stop%", "min_kar"]
-        if cfg.sermaye > 0:
-            risk_tl = cfg.sermaye * cfg.risk_pct / 100.0
-            per_share = (topn["fiyat"] - topn["stop"]).replace(0, np.nan)
-            topn["lot"] = (risk_tl / per_share).apply(
-                lambda x: int(x) if pd.notna(x) and x > 0 else 0)
-            topn["tutar"] = (topn["lot"] * topn["fiyat"]).round(0)
-            topn["tutar"] = topn["tutar"].apply(lambda x: int(x) if pd.notna(x) else 0)
-            risk_cols += ["lot", "tutar"]
-        cols = cols + risk_cols
-
         baslik = (f"ALINABILIR HISSELER  (kapi+temel suzgecli, skor>={cfg.min_score})"
                   if cfg.alinabilir else
                   f"EN IYI {len(topn)} HISSE" + (", temel suzgecli" if cfg.temel else ""))
@@ -626,18 +696,8 @@ def run(cfg: Config, tickers_path: str, exclude_path: str, out_path: str):
         print("=" * 78)
         print(topn[cols].to_string(index=False))
         print("=" * 78)
-        print(f"  stop = fiyat - {cfg.stop_atr:g}xATR (zarar-kes, asagi koruma).")
-        print(f"  min_kar = +%{cfg.hedef_pct:g} -> bu bir TABAN, satis noktasi DEGIL.")
-        print(f"  Oraya gelince SATMA: stopu yukari cek (once girise=breakeven), sonra fiyat")
-        print(f"  her yeni tepe yaptikca stopu ~stop% kadar altinda surukle (iz suren stop).")
-        print(f"  Boylece en az ~%{cfg.hedef_pct:g} garanti, ustu acik kalir. Broker'da 'iz suren stop' emri koy.")
-        if cfg.sermaye > 0:
-            print(f"  lot/tutar: {cfg.sermaye:,.0f} TL sermaye, islem basi %{cfg.risk_pct:g} risk"
-                  f" (~{cfg.sermaye*cfg.risk_pct/100:,.0f} TL) varsayimiyla.")
-        else:
-            print("  Pozisyon onerisi icin: --sermaye 100000 --risk 1  ekle.")
-        print("  uygun=1 -> likidite/yapi kapilarini gecti.  temel=OK -> karli (eps>0).")
-        print("  Yine de sen karar ver: grafige bak, kar_marji + haber kontrol et.")
+        print("  uygun=1 -> likidite/yapi/rejim kapilarini gecti.  temel=OK -> karli (eps>0).")
+        print("  Stop/hedef/pozisyonu SEN belirle: grafige bak, destek/direnc + haber kontrol et.")
         print("=" * 78 + "\n")
         return
 
@@ -660,7 +720,7 @@ def run(cfg: Config, tickers_path: str, exclude_path: str, out_path: str):
 
 def _dim_cols(mode: str) -> list:
     return (["trend", "momentum", "adx_guc", "hacim", "rolatif_guc"] if mode == "A"
-            else ["asiri_satim", "donus_tetigi", "hacim", "vwap_donus", "rolatif_guc"])
+            else ["asiri_satim", "donus_tetigi", "hacim", "dip_yapisi", "rolatif_guc"])
 
 
 def _build_alinabilir_df(cfg: Config, df: pd.DataFrame) -> pd.DataFrame:
@@ -682,22 +742,19 @@ def _build_alinabilir_df(cfg: Config, df: pd.DataFrame) -> pd.DataFrame:
         cand["kar_marji"] = marj[cand.index].map(
             lambda m: round(m * 100, 1) if isinstance(m, (int, float)) else None)
         cand["eps"] = cand["eps"].map(lambda e: round(e, 2) if isinstance(e, (int, float)) else None)
+        # bilanco tarihi: 7 gun ve daha yakin olanlari ELE (bilanco oncesi pozisyon = kumar)
+        cand["bilanco_gun"] = cand["ticker"].map(lambda t: funds.get(t, {}).get("bilanco_gun"))
+        yakin = cand["bilanco_gun"].apply(lambda g: isinstance(g, (int, float)) and g <= 7)
+        n_elenen = int(yakin.sum())
+        if n_elenen:
+            log.info("Bilancoya <=7 gun kalan %d aday elendi: %s",
+                     n_elenen, ", ".join(cand.loc[yakin, "ticker"]))
+        cand = cand[~yakin].copy()
     if cand.empty:
         return pd.DataFrame()
-    cand["atr"] = pd.to_numeric(cand["atr"], errors="coerce")
-    cand["stop"] = (cand["fiyat"] - cfg.stop_atr * cand["atr"]).round(2)
-    cand["stop%"] = (cfg.stop_atr * cand["atr"] / cand["fiyat"] * 100).round(1)
-    cand["min_kar"] = (cand["fiyat"] * (1 + cfg.hedef_pct / 100.0)).round(2)
     dims = _dim_cols(cfg.mode)
-    show = ["ticker", "fiyat", "skor", "eps", "kar_marji", "rsi", "adx"] + dims + \
-           ["stop", "stop%", "min_kar"]
-    if cfg.sermaye > 0:
-        rt = cfg.sermaye * cfg.risk_pct / 100.0
-        ps = (cand["fiyat"] - cand["stop"]).replace(0, np.nan)
-        cand["lot"] = (rt / ps).apply(lambda x: int(x) if pd.notna(x) and x > 0 else 0)
-        cand["tutar"] = (cand["lot"] * cand["fiyat"]).round(0).apply(
-            lambda x: int(x) if pd.notna(x) else 0)
-        show += ["lot", "tutar"]
+    show = ["ticker", "fiyat", "yil_konum", "destek", "direnc", "destek_%", "direnc_%",
+            "bilanco_gun", "skor", "eps", "kar_marji", "rsi", "adx", "atr_pct"] + dims
     return cand[show].reset_index(drop=True)
 
 

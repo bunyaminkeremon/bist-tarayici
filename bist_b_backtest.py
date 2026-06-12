@@ -8,8 +8,9 @@ Tarayicidaki AYNI kurallari gecmis veride test eder ve skor katmanlarini
   B modu : dip donus / mean-reversion
   A modu : trend takibi
 
-Skor = 0-5 boyut toplami. Kapilar (likidite / yapi / [B'de] ADX) skordan AYRIDIR;
-her katmanda ayni sekilde uygulanir. Bir bar yalnizca TEK katmana girer (skor == k).
+Skor = 0-5 boyut toplami. Kapilar (likidite / yapi / rejim / volatilite / [B'de] ADX)
+skordan AYRIDIR; her katmanda ayni sekilde uygulanir. Bir bar yalnizca TEK katmana
+girer (skor == k).
 
 == DURUSTLUK NOTLARI ==
 - Look-ahead YOK: sinyal bar t'de, giris t+1 ACILISINDA.
@@ -19,6 +20,8 @@ her katmanda ayni sekilde uygulanir. Bir bar yalnizca TEK katmana girer (skor ==
 - Yuksek skorlarda islem sayisi AZ -> gurultu; kucuk orneklem dikkatli yorumlanir.
 - Giris-edge = (o katmanin sinyal barlari medyan ileri getirisi) - (tum barlar medyani).
   Cikis/pozisyon ayarindan bagimsiz; giris kuralinin saf degeri.
+- Yapi/rejim kapilari 4h'da gunluk verinin EMA-yaklasimi ile temsil edilir (tarayici
+  gunluk EMA kullaniyor; backtest 4h EMA ile esdeger uzunlukta yaklasir).
 """
 from __future__ import annotations
 
@@ -45,18 +48,20 @@ class BTConfig:
     mode: str = "B"                 # "B" = dip donus, "A" = trend takibi
     start: str = ""                 # out-of-sample: yalnizca bu tarihten SONRAKI girisleri say (YYYY-MM-DD)
     end: str = ""                   # out-of-sample: yalnizca bu tarihten ONCEKI girisleri say (YYYY-MM-DD)
-    use_candle: bool = True         # B-modu: mum formasyonu kosulu (False = formasyonsuz, donus=sadece MACD)
+    use_candle: bool = True         # B-modu: mum formasyonu kosulu (False = formasyonsuz, donus=sadece kirilim)
     # tarayici parametreleri (ayni)
     rsi_len: int = 14
     bb_len: int = 20
-    bb_mult: float = 2.0
+    bb_mult: float = 2.6
     vol_len: int = 20
     vol_mult: float = 1.3
     adx_len: int = 14
     adx_strong: float = 30.0
     rs_lookback: int = 10
-    min_turnover_tl: float = 5_000_000.0
-    htf_factor: float = 0.90
+    min_turnover_tl: float = 15_000_000.0
+    htf_factor: float = 0.95
+    vol_floor_pct: float = 0.0       # ATR/fiyat alt sinir (%)  [TESHIS: band acik]
+    vol_ceil_pct: float = 100.0      # ATR/fiyat ust sinir (%)  [TESHIS: band acik]
     # cikis kurallari
     stop_atr: float = 2.0
     stop_pct: float = 0.0          # >0 ise: SABIT yuzde stop (entry*(1-pct/100)); ATR stopu gormezden gelir
@@ -87,6 +92,10 @@ class BTConfig:
     @property
     def htf_len(self) -> int:
         return 400 if self.interval == "4h" else 200
+
+    @property
+    def regime_len(self) -> int:
+        return 100 if self.interval == "4h" else 50   # ~50 gunluk EMA esdegeri (rejim kapisi)
 
     @property
     def fetch_interval(self) -> str:
@@ -146,11 +155,11 @@ def _sr_masks(df: pd.DataFrame, cfg: BTConfig):
     return near, room
 
 
-def compute_signals(df: pd.DataFrame, idx_close, cfg: BTConfig):
+def compute_signals(df: pd.DataFrame, idx_daily_close, cfg: BTConfig):
     # --- AB KESISIMI: ayni barda hem A hem B esigi geciyorsa sinyal ---
     if cfg.mode == "AB":
-        a_score, a_gate, atr_v = compute_signals(df, idx_close, dc_replace(cfg, mode="A"))
-        b_score, b_gate, _ = compute_signals(df, idx_close, dc_replace(cfg, mode="B"))
+        a_score, a_gate, atr_v = compute_signals(df, idx_daily_close, dc_replace(cfg, mode="A"))
+        b_score, b_gate, _ = compute_signals(df, idx_daily_close, dc_replace(cfg, mode="B"))
         both = ((a_score >= cfg.min_score) & a_gate &
                 (b_score >= cfg.min_score) & b_gate).fillna(False)
         score = (both.astype(int) * 5)          # ikisi de gecerse skor=5 (en ust katmana dusin)
@@ -167,9 +176,10 @@ def compute_signals(df: pd.DataFrame, idx_close, cfg: BTConfig):
 
     vol_dim = (v > vol_avg * cfg.vol_mult).fillna(False)
 
-    if idx_close is not None:
-        idx_c = idx_close.reindex(c.index).ffill()
-        ratio = c / idx_c.replace(0.0, np.nan)
+    # rolatif guc: GUNLUK endeks tarih bazinda 4h barlara hizalanir (4h endeks guvenilmez)
+    idx_b = s.align_daily_to_bars(idx_daily_close, c.index) if idx_daily_close is not None else None
+    if idx_b is not None:
+        ratio = c / idx_b.replace(0.0, np.nan)
         rs_dim = (ratio > ratio.shift(cfg.rs_lookback)).fillna(False)
     else:
         rs_dim = pd.Series(False, index=c.index)
@@ -190,22 +200,44 @@ def compute_signals(df: pd.DataFrame, idx_close, cfg: BTConfig):
             _, room = _sr_masks(df, cfg)
             gate_ok = gate_ok & pd.Series(room, index=df.index)   # A: dirence alan olmali
     else:
+        # === B-MODU (tarayici ile birebir) ===
         _, _, bb_low = s.bollinger(c, cfg.bb_len, cfg.bb_mult)
-        vwap_v = s.session_vwap(df)
         bull = s.candle_patterns(df)
-        rsi_cond = (rsi_v.rolling(5).min() < 30) & (rsi_v > rsi_v.shift(1))
-        bb_cond = ((l - bb_low).rolling(5).min() <= 0) & (c > bb_low)
+
+        # asiri satim: RSI son 10 barda <=30 gordu VE simdi >45 (donus onayli)  |  veya Bollinger alt band reddi
+        rsi_cond = ((rsi_v.rolling(10).min() <= 30) & (rsi_v > 45)).fillna(False)
+        bb_cond = (((l - bb_low).rolling(5).min() <= 0) & (c > bb_low)).fillna(False)
         oversold = (rsi_cond | bb_cond).fillna(False)
-        macd_turn = ((hist > hist.shift(1)) & (hist.shift(1) <= hist.shift(2))).fillna(False)
+
+        # donus tetigi: onceki barin tepesini asarak kapanis VEYA boga mum
+        close_break = (c > h.shift(1)).fillna(False)
         if cfg.use_candle:
-            reversal = (bull & macd_turn).fillna(False)
+            reversal = (close_break | bull).fillna(False)
         else:
-            reversal = macd_turn.fillna(False)   # formasyon kosulu kaldirildi
-        vwap_dim = ((c <= vwap_v) & (c > c.shift(1))).fillna(False)
+            reversal = close_break.fillna(False)   # formasyon kosulu kaldirildi
+
+        # dip yapisi (VWAP yerine, 4h-uygun): higher-low + yukari kapanis
+        dip_yapisi = ((l > l.shift(1)) & (c > c.shift(1))).fillna(False)
+
         score = (oversold.astype(int) + reversal.astype(int) + vol_dim.astype(int)
-                 + vwap_dim.astype(int) + rs_dim.astype(int))
+                 + dip_yapisi.astype(int) + rs_dim.astype(int))
+
+        # --- KAPILAR ---
         strong_down = ((adx_v > cfg.adx_strong) & (minus_di > plus_di)).fillna(False)
-        gate_ok = ((~strong_down) & liq_ok & structure_ok).fillna(False)
+        # volatilite bandi: ATR/fiyat vol_floor..vol_ceil arasi
+        atr_pct = (atr_v / c.replace(0.0, np.nan) * 100.0)
+        vol_band_ok = atr_pct.between(cfg.vol_floor_pct, cfg.vol_ceil_pct).fillna(False)
+        # piyasa rejimi (SERT kapi): GUNLUK endeks > gunluk EMA50 (tarayici ile ayni),
+        # tarih bazinda 4h barlara hizalanir (Yahoo'da 4h endeks verisi guvenilmez).
+        regime_ok = pd.Series(True, index=c.index)        # endeks yoksa bloklamayalim
+        if idx_daily_close is not None:
+            ema50_d = s.ema(idx_daily_close, 50)
+            ic_b = s.align_daily_to_bars(idx_daily_close, c.index)
+            em_b = s.align_daily_to_bars(ema50_d, c.index)
+            if ic_b is not None and em_b is not None:
+                regime_ok = (ic_b > em_b).fillna(False)
+
+        gate_ok = ((~strong_down) & liq_ok & structure_ok & regime_ok & vol_band_ok).fillna(False)
         if cfg.use_sr:
             near, _ = _sr_masks(df, cfg)
             gate_ok = gate_ok & pd.Series(near, index=df.index)   # B: destege yakin olmali
@@ -287,10 +319,10 @@ def _window_mask(index: pd.DatetimeIndex, start: str, end: str) -> np.ndarray:
     win = np.ones(len(index), dtype=bool)
     tz = getattr(index, "tz", None)
     if start:
-        s = pd.Timestamp(start)
-        if tz is not None and s.tz is None:
-            s = s.tz_localize(tz)
-        win &= np.asarray(index >= s)
+        st = pd.Timestamp(start)
+        if tz is not None and st.tz is None:
+            st = st.tz_localize(tz)
+        win &= np.asarray(index >= st)
     if end:
         e = pd.Timestamp(end)
         if tz is not None and e.tz is None:
@@ -349,6 +381,27 @@ def fetch_bt(cfg: BTConfig, ticker: str, retries: int = 2):
     return None
 
 
+def fetch_index_daily(cfg: BTConfig):
+    """XU100 GUNLUK kapanis serisi (rejim + rolatif guc icin). 4h endeks Yahoo'da
+    guvenilmez oldugu icin gunluk veri tarih bazinda 4h barlara hizalanir."""
+    try:
+        import yfinance as yf
+        period = "729d" if cfg.interval == "4h" else "5y"
+        d = yf.download(cfg.index_symbol, period=period, interval="1d",
+                        auto_adjust=True, progress=False, threads=False)
+        if d is None or d.empty:
+            return None
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        d = d.loc[:, ~pd.Index(d.columns).duplicated()]
+        if "Close" not in d.columns:
+            return None
+        return pd.to_numeric(d["Close"], errors="coerce").dropna()
+    except Exception as e:
+        log.debug("gunluk endeks hatasi: %s", e)
+        return None
+
+
 def benchmark_return(cfg: BTConfig) -> float:
     """XU100 al-tut getirisi (%). Saglam: gunluk veriyle, ilk/son gecerli kapanis."""
     try:
@@ -374,7 +427,7 @@ def benchmark_return(cfg: BTConfig) -> float:
     return float("nan")
 
 
-def backtest_symbol(cfg: BTConfig, ticker: str, idx_close):
+def backtest_symbol(cfg: BTConfig, ticker: str, idx_daily_close):
     """Doner: (tier->trades, tier->sig_fwd_list, all_fwd_list)."""
     empty = ({t: [] for t in cfg.tiers}, {t: [] for t in cfg.tiers}, [])
     try:
@@ -382,7 +435,7 @@ def backtest_symbol(cfg: BTConfig, ticker: str, idx_close):
         min_bars = cfg.htf_len + cfg.max_bars + 10
         if df is None or len(df) < min_bars:
             return empty
-        score, gate_ok, atr_v = compute_signals(df, idx_close, cfg)
+        score, gate_ok, atr_v = compute_signals(df, idx_daily_close, cfg)
         score_np = score.to_numpy(); gate_np = gate_ok.to_numpy()
         fwd = _fwd_returns(df, cfg)
         finite = np.isfinite(fwd)
@@ -520,11 +573,10 @@ def run(cfg: BTConfig, tickers_path: str, out_csv: str):
         tickers = tickers[: cfg.limit]
     log.info("%d hisse backtest ediliyor (%s, mod=%s, katmanlar=%s)...",
              len(tickers), cfg.interval, cfg.mode, cfg.tiers)
-    log.info("Endeks verisi cekiliyor (%s)...", cfg.index_symbol)
-    idx_df = fetch_bt(cfg, cfg.index_symbol)
-    idx_close = idx_df["Close"] if idx_df is not None else None
-    if idx_close is None:
-        log.warning("Endeks alinamadi; rolatif guc boyutu devre disi kalacak.")
+    log.info("Gunluk endeks verisi cekiliyor (%s)...", cfg.index_symbol)
+    idx_daily_close = fetch_index_daily(cfg)
+    if idx_daily_close is None:
+        log.warning("Gunluk endeks alinamadi; rolatif guc + rejim kapisi devre disi (rejim bloklamaz).")
     bench = benchmark_return(cfg)
 
     agg_trades = {t: [] for t in cfg.tiers}
@@ -532,7 +584,7 @@ def run(cfg: BTConfig, tickers_path: str, out_csv: str):
     agg_allfwd = []
     done = 0
     with ThreadPoolExecutor(max_workers=cfg.workers) as ex:
-        futs = {ex.submit(backtest_symbol, cfg, t, idx_close): t for t in tickers}
+        futs = {ex.submit(backtest_symbol, cfg, t, idx_daily_close): t for t in tickers}
         for f in as_completed(futs):
             done += 1
             if done % 50 == 0 or done == len(tickers):
@@ -553,7 +605,7 @@ def parse_args():
                    help="B = dip donus (varsayilan), A = trend takibi")
     p.add_argument("--start", default="", help="out-of-sample: bu tarihten SONRAKI girisler (YYYY-MM-DD)")
     p.add_argument("--end", default="", help="out-of-sample: bu tarihten ONCEKI girisler (YYYY-MM-DD)")
-    p.add_argument("--no-candle", action="store_true", help="B-modu: mum formasyonu kosulunu kaldir (donus=sadece MACD)")
+    p.add_argument("--no-candle", action="store_true", help="B-modu: mum formasyonu kosulunu kaldir (donus=sadece kirilim)")
     p.add_argument("--sr", action="store_true",
                    help="Destek/direnc filtresi: B = destege <=%%2 yakin, A = dirence >=%%3 alan")
     p.add_argument("--tickers", default="tickers.txt")

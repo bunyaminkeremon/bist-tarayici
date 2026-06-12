@@ -13,7 +13,9 @@ BASLATMA:
 
 NOT: Bu bir FIKIR TARAMASIDIR, kanitlanmis al sinyali degildir. Genis backtest bu
 stratejinin saglam/kalici bir edge tasimadigini gosterdi; cikan hisseleri otomatik
-'al' olarak gorme. Karar grafik + haber + kendi yorumunla verilir.
+'al' olarak gorme. Tarayici TEMIZ BIR EVREN suzer (likit + uzun vade yukari + piyasa
+rejimi + makul oynaklik); stop/seviye/pozisyonu grafik + haber + kendi yorumunla SEN
+belirlersin. (BIST'te otomatik stop/lot cikarilmistir.)
 """
 import os
 
@@ -42,21 +44,25 @@ with st.sidebar:
             help="Likit 300: en çok işlem gören 300 hisse (gerçekten tradeable, daha temiz). "
                  "Tüm BIST: ~600 hisse (küçük/likit olmayanlar dahil).")
 
-    para = "USDT" if is_kripto else "TL"
-    sermaye = st.number_input(f"Sermaye ({para})", min_value=0, value=100000, step=1000)
-    risk = st.number_input("İşlem başı risk %", min_value=0.1, value=1.0, step=0.5)
     min_score = st.slider("Minimum skor", 0, 5, 3, help="3 = seçici, 2 = daha geniş liste")
-    hedef = st.number_input("Min kâr tabanı %", min_value=1.0, value=5.0, step=1.0,
-                            help="Satış değil; +%X'e gelince trailing stop başlat")
-    stop_atr = st.number_input("Stop ATR çarpanı", min_value=0.5, value=2.0, step=0.5)
+
+    # Risk/pozisyon ayarlari YALNIZCA KRIPTO icin.
+    # BIST'te otomatik stop/lot/hedef cikarildi: stop ve seviyeyi grafikte SEN belirlersin.
     if is_kripto:
+        sermaye = st.number_input("Sermaye (USDT)", min_value=0, value=100000, step=1000)
+        risk = st.number_input("İşlem başı risk %", min_value=0.1, value=1.0, step=0.5)
+        hedef = st.number_input("Min kâr tabanı %", min_value=1.0, value=5.0, step=1.0,
+                                help="Satış değil; +%X'e gelince trailing stop başlat")
+        stop_atr = st.number_input("Stop ATR çarpanı", min_value=0.5, value=2.0, step=0.5)
         coin_n = st.slider("Kaç coin taransın (en likit)", 30, 300, 120, step=10)
+
     workers = st.slider("Paralel indirme", 1, 10, 5 if is_kripto else 3)
     st.divider()
     if is_kripto:
         st.caption("Veri: Binance (gerçek zamanlı, anahtar gerekmez). Endeks = BTC.")
     else:
-        st.caption("Veri: yfinance (~15 dk gecikmeli, son kapanmış 4h bar).")
+        st.caption("Veri: yfinance (~15 dk gecikmeli, son kapanmış 4h bar). "
+                   "Stop/seviye/pozisyonu grafikte sen belirlersin.")
 
 ad = "Kripto" if is_kripto else "BIST"
 if mode_code == "A":
@@ -105,10 +111,10 @@ if st.button("🔍 TARA", type="primary", width="stretch"):
                     st.warning("`bist300.txt` bulunamadı; tüm BIST taranıyor. "
                                "Likit listeyi oluşturmak için: `python3 top_universe.py 300 bist300.txt`")
             # alinabilir + temel: KALITE süzgeci açık (kârlı + faaliyet marjı >= 0)
+            # BIST'te stop/lot cikarildi -> sermaye/risk/hedef/stop_atr GECILMEZ.
             cfg = s.Config(interval="4h", min_score=int(min_score), mode=mode_code,
                            alinabilir=True, temel=True,
-                           sermaye=float(sermaye), risk_pct=float(risk), hedef_pct=float(hedef),
-                           stop_atr=float(stop_atr), workers=int(workers), use_cache=False)
+                           workers=int(workers), use_cache=False)
             df = s.tara_alinabilir(cfg, tickers_file, "exclusions.txt", progress=cb)
         st.session_state["sonuc"] = df
         st.session_state["zaman"] = pd.Timestamp.now().strftime("%H:%M:%S")
@@ -132,12 +138,22 @@ if "sonuc" in st.session_state:
         st.success(f"{len(df)} aday  —  {st.session_state.get('scan_key','')}  —  "
                    f"tarama {st.session_state.get('zaman','')}")
         st.dataframe(df, width="stretch", hide_index=True)
-        st.info(
-            f"**stop** = zarar-kes.  **min_kar** = +%{hedef:g} TABAN (satış değil; oraya gelince "
-            f"stopu yukarı çek ve fiyat tepe yaptıkça sürükle — trailing).  "
-            f"**lot/miktar/tutar** = sabit %{risk:g} riske göre öneri."
-        )
+        if is_kripto:
+            st.info(
+                f"**stop** = zarar-kes.  **min_kar** = +%{hedef:g} TABAN (satış değil; oraya gelince "
+                f"stopu yukarı çek ve fiyat tepe yaptıkça sürükle — trailing).  "
+                f"**lot/miktar/tutar** = sabit %{risk:g} riske göre öneri."
+            )
+        else:
+            st.info(
+                "**Temiz evren listesi** (kapılardan geçti: likit + uzun vade yukarı + piyasa "
+                "rejimi + makul oynaklık `atr_pct`).  "
+                "⚠️ **Skora göre sıralama yapma** — backtest skorun edge taşımadığını, hatta ters "
+                "çalıştığını gösterdi.  `asiri_satim=1` olanlar gerçek dip; yüksek RSI'lılar zaten "
+                "uzamış (geç giriş).  **Stop / seviye / pozisyonu grafikte SEN belirle.**"
+            )
         st.caption("Bunlar 'al' sinyali değil, araştırılacak adaylardır. Karar senin: "
-                   "grafiğe bak, haber kontrol et, emir anında canlı fiyata göre stop/miktarı güncelle.")
+                   "grafiğe bak (destek/direnç + formasyon), haber/bilanço kontrol et, "
+                   "emir anında canlı fiyata göre karar ver.")
 else:
     st.info("Soldan ayarları seç, sonra **TARA** butonuna bas.")
